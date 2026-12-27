@@ -741,11 +741,17 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                                   daemon=True, name=reader_name)
         session._reader_thread = reader
         with self._lock:
-            self._prune_if_needed()
+            to_release = self._prune_if_needed()
             # Completion takes this lock too. Starting here also leaves no
             # ghost entry if the interpreter cannot start another thread.
             reader.start()
             self._running[session.id] = session
+        # Release pruned OS handles OUTSIDE the lock. A hung PTY child's
+        # close() blocks on signal delivery, and doing it under _lock would
+        # stall every other registry reader (list_sessions() included) —
+        # the gateway-event-loop deadlock behind the 2026-12-27 outage.
+        for stale in to_release:
+            self._release_finished_handles(stale)
         self._write_checkpoint()
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
@@ -2039,8 +2045,15 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     # ----- Cleanup / Pruning -----
 
-    def _prune_if_needed(self):
-        """Drop expired, then oldest-over-cap finished sessions (hold _lock); keep pending scope stops and unpublished notices."""
+    def _prune_if_needed(self) -> List["ProcessSession"]:
+        """Drop expired, then oldest-over-cap finished sessions (hold _lock); keep pending scope stops and unpublished notices.
+
+        Returns the dropped sessions so the caller releases their OS handles
+        AFTER dropping _lock. Releasing under _lock is the deadlock: a hung PTY
+        child's ``pty.close()`` blocks on signal delivery, so holding the
+        registry lock across it stalls every other reader — ``list_sessions()``
+        included — and that is what wedged the gateway event loop (2026-12-27).
+        """
         from agent.completion_notices.awaiting import retained_for_delivery
         now = time.time()
         prunable = {sid: s for sid, s in self._finished.items()
@@ -2049,20 +2062,23 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         over_cap = len(self._running) + len(self._finished) - len(expired) >= MAX_PROCESSES
         if over_cap and (survivors := [sid for sid in prunable if sid not in expired]):
             expired.append(min(survivors, key=lambda sid: self._finished[sid].started_at))
+        to_release: List["ProcessSession"] = []
         for sid in expired:
             # Belt-and-suspenders handle release: sessions normally arrive in
             # _finished via _move_to_finished(), which already released their
             # Popen/PTY handles — but any session inserted into _finished
             # directly (defensive paths, historical checkpoints) would
             # otherwise carry its OS handles to the grave unreleased. The
-            # release is idempotent, so double-closing is safe.
-            self._release_finished_handles(self._finished[sid])
-            del self._finished[sid]
+            # release is idempotent, so double-closing is safe; the actual
+            # close is deferred to the caller (outside _lock) so a blocking
+            # PTY close can never stall the registry lock.
+            to_release.append(self._finished.pop(sid))
         # Belt-and-suspenders against module-lifetime growth: forget consumed /
         # poll-observed marks for any session no longer tracked at all.
         tracked = self._running.keys() | self._finished.keys()
         self._completion_consumed &= tracked
         self._poll_observed &= tracked
+        return to_release
 
 
 
