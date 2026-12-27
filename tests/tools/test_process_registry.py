@@ -869,6 +869,59 @@ class TestFinishedHandleRelease:
         assert session.id not in registry._finished
         assert pty_closed["closed"], "pruned session must release its PTY handle"
 
+    def test_list_sessions_does_not_block_on_hung_pty_close(self, registry):
+        """list_sessions must return while a hung PTY child's close() blocks.
+
+        Regression for the 2026-12-27 gateway outage: ``_prune_if_needed()``
+        released finished sessions' OS handles (``pty.close()``) INSIDE the
+        registry lock. A hung PTY child never finishes its teardown, so the
+        blocking close held ``_lock`` and every other registry reader —
+        ``list_sessions()`` included — stalled. The gateway's liveness scan
+        calls ``list_sessions()`` on the event loop, so the wedge froze the
+        whole gateway. The fix releases handles outside ``_lock``; this test
+        holds a release thread inside ``close()`` and proves ``list_sessions()``
+        still returns promptly.
+        """
+        close_started = threading.Event()
+        allow_close = threading.Event()
+
+        class _HungPty:
+            def close(self):
+                close_started.set()
+                # Simulate a PTY child that never finishes teardown: block
+                # until the test releases us.
+                allow_close.wait(timeout=10)
+
+        session = _make_session(sid="proc_hung_pty", exited=True)
+        session._pty = _HungPty()
+        # Force TTL expiry so prune drops it.
+        session.started_at = time.time() - (FINISHED_TTL_SECONDS + 60)
+        registry._finished[session.id] = session
+
+        # Mirror the spawn path exactly: prune under the lock, release outside.
+        def prune_and_release():
+            with registry._lock:
+                dropped = registry._prune_if_needed()
+            for stale in dropped:
+                registry._release_finished_handles(stale)
+
+        releaser = threading.Thread(target=prune_and_release)
+        releaser.start()
+        try:
+            # Wait until the releaser is stuck inside close() (no lock held).
+            assert close_started.wait(timeout=5.0), "releaser never reached pty.close()"
+            start = time.monotonic()
+            result = registry.list_sessions()
+            elapsed = time.monotonic() - start
+            assert elapsed < 1.0, (
+                f"list_sessions blocked {elapsed:.2f}s on a hung PTY close "
+                "(the 2026-12-27 deadlock)"
+            )
+            assert all(r["session_id"] != "proc_hung_pty" for r in result)
+        finally:
+            allow_close.set()
+            releaser.join(timeout=5)
+
 
 
 # =========================================================================
